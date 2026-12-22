@@ -37,12 +37,15 @@ $AlertCategory = 'McAfee Removal'
 # uses the community-hosted copy, pinned to one commit and checked by SHA256 and McAfee signature.
 # To self-host, change the URLs. The hashes stay the same if the files are unmodified.
 $ToolBase = 'https://raw.githubusercontent.com/andrew-s-taylor/public/e524dacb794966097f5d566de6f97ec76a7633d0/De-Bloat'
+# MCPR 10.5 knows about current McAfee (WPS) but its program refuses to run without its own window.
+# The 10.4 program still runs silently, so it is used with the 10.5 removal files.
 $CleanupTools = @(
-    @{ Name = 'MCPR 10.5'; Url = "$ToolBase/mccleanup.zip";   Sha256 = '231264F76973F7F9A27AD7A3BD9FEDE8451584968511F320E7FF3B5378E231B4' }
-    @{ Name = 'MCPR 10.4'; Url = "$ToolBase/mcafeeclean.zip"; Sha256 = 'CBFCD1CE6C2CCF6B297CB7C46B916EEAA9165CAB701E4C2F26A381173596256F' }
+    @{ Name = 'MCPR 10.5 removal files'; Url = "$ToolBase/mccleanup.zip";   Sha256 = '231264F76973F7F9A27AD7A3BD9FEDE8451584968511F320E7FF3B5378E231B4' }
+    @{ Name = 'MCPR 10.4 program'; Url = "$ToolBase/mcafeeclean.zip"; Sha256 = 'CBFCD1CE6C2CCF6B297CB7C46B916EEAA9165CAB701E4C2F26A381173596256F' }
 )
 $CleanupModules = 'StopServices,MFSY,PEF,MXD,CSP,Sustainability,MOCP,MFP,APPSTATS,Auth,EMproxy,FWDRIVER,HW,MAS,MAT,MBK,MCPR,McProxy,McSvcHost,VUL,MHN,MNA,MOBK,MPFP,MPFPCU,MPS,SHRED,MPSCU,MQC,MQCCU,MSAD,shrd,MSK,MSKCU,MWL,NMC,Redir,VS,REMEDIATION,MSC,YAP,TRUEKEY,LAM,PCB,Symlink,SafeConnect,MGS,WPS,MSSPlus,WMIRemover,RESIDUE'
 
+$CleanupLog = "$env:windir\Temp\McAfeeRemoval_mccleanup.txt"
 $UninstallTimeoutMin = 10
 $CleanupTimeoutMin   = 20
 
@@ -257,8 +260,8 @@ function Remove-McAfeeAppx {
     }
 }
 
-function Invoke-CleanupTool {
-    # Returns $true if the tool ran
+function Get-CleanupTool {
+    # Downloads, checks and extracts one MCPR package. Returns its folder, or $null.
     param($Tool, [string]$WorkRoot)
 
     $zip = Join-Path $WorkRoot "$($Tool.Sha256.Substring(0,8)).zip"
@@ -266,28 +269,47 @@ function Invoke-CleanupTool {
     Write-Log "Downloading $($Tool.Name)"
     try {
         Invoke-WebRequest -Uri $Tool.Url -OutFile $zip -UseBasicParsing -ErrorAction Stop
+        if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $Tool.Sha256) { throw 'file hash does not match' }
+        Expand-Archive -Path $zip -DestinationPath $dir -Force -ErrorAction Stop
     } catch {
-        Add-Note "$($Tool.Name): download failed. $($_.Exception.Message)"
-        return $false
+        Add-Note "$($Tool.Name): not used. $($_.Exception.Message)"
+        return $null
     }
-    if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $Tool.Sha256) {
-        Add-Note "$($Tool.Name): file hash does not match, so it was not run"
-        return $false
-    }
-    try { Expand-Archive -Path $zip -DestinationPath $dir -Force -ErrorAction Stop }
-    catch { Add-Note "$($Tool.Name): could not extract. $($_.Exception.Message)"; return $false }
+    return $dir
+}
+
+function Invoke-Cleanup {
+    # Returns $true if McAfee's removal tool ran
+    param([string]$WorkRoot)
+
+    $dir = Get-CleanupTool $CleanupTools[0] $WorkRoot
+    $old = Get-CleanupTool $CleanupTools[1] $WorkRoot
+    if (-not $dir -or -not $old) { return $false }
 
     $exe = Join-Path $dir 'mccleanup.exe'
+    Copy-Item -LiteralPath (Join-Path $old 'mccleanup.exe') -Destination $exe -Force -ErrorAction Stop
     $signature = Get-AuthenticodeSignature $exe
     if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O="?McAfee, (LLC|Inc)') {
-        Add-Note "$($Tool.Name): McAfee signature check failed ($($signature.Status)), so it was not run"
+        Add-Note "McAfee removal tool: signature check failed ($($signature.Status)), so it was not run"
         return $false
     }
 
-    Write-Log "Running $($Tool.Name). This can take several minutes."
-    $code = Invoke-Process $exe "-p $CleanupModules -v -s" $CleanupTimeoutMin $dir
-    Write-Log "  Exit code: $code"
-    Start-Sleep -Seconds 20
+    # A second pass often clears what the first one could not
+    $code = $null
+    foreach ($pass in 1, 2) {
+        Write-Log "Running McAfee removal tool, pass $pass. This can take several minutes."
+        $code = Invoke-Process $exe "-p $CleanupModules -v -s" $CleanupTimeoutMin $dir
+        Write-Log "  Exit code: $code"
+        Start-Sleep -Seconds 20
+        if ($null -eq $code -or $code -eq 0) { break }
+    }
+
+    $log = Join-Path $dir 'mccleanup.txt'
+    if (Test-Path -LiteralPath $log) {
+        Copy-Item -LiteralPath $log -Destination $CleanupLog -Force -ErrorAction SilentlyContinue
+        Write-Log "  Tool log saved to $CleanupLog"
+    }
+    if ($null -ne $code -and $code -ne 0) { Add-Note "McAfee removal tool finished with code $code. See $CleanupLog" }
     return ($null -ne $code)
 }
 
@@ -418,13 +440,7 @@ function Invoke-Main {
         if ($LASTEXITCODE -ne 0) { throw 'Could not secure the working folder.' }
         try {
             [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-            $toolRan = $false
-            foreach ($tool in $CleanupTools) {
-                if (Invoke-CleanupTool $tool $work) { $toolRan = $true }
-                # The older version is only needed if something is still properly installed
-                $now = Get-Snapshot
-                if (-not (@($now.Products).Count -or @($now.Services | Where-Object { -not $_.PendingDelete }).Count)) { break }
-            }
+            $toolRan = Invoke-Cleanup $work
             # If the tool could not run, only tidy up when no product is still installed
             if ($toolRan -or -not @((Get-Snapshot).Products).Count) { Remove-McAfeeLeftover }
         } finally {
