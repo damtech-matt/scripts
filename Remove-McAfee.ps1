@@ -55,6 +55,10 @@ $EnterprisePattern = 'Trellix|McAfee (Agent|Endpoint|VirusScan Enterprise|AntiSp
 # Never removed automatically: pulling disk encryption out can leave data unreadable.
 $EncryptionPattern = '(McAfee|Trellix) (Drive Encryption|File and Removable|Endpoint Encryption|Management of Native)'
 
+# File-scanning and early-start drivers left behind by the current consumer app. Only their service
+# entries are removed. The .sys files stay: deleting mfeelam.sys first could stop Windows booting.
+$ConsumerDrivers = 'mfesec', 'mfeelam'
+
 $McAfeeFolders = @(
     "$env:ProgramFiles\McAfee"
     "$env:ProgramFiles\McAfee.com"
@@ -168,6 +172,14 @@ function Get-PendingDeletePath {
     @($value | Where-Object { $_ -match 'McAfee' } | ForEach-Object { $_ -replace '^[!*\d]*\\\?\?\\', '' })
 }
 
+function Get-McAfeeRegistration {
+    # What Windows Security Center (and so most RMM and security tools) believes is installed
+    foreach ($class in 'AntiVirusProduct', 'FirewallProduct', 'AntiSpywareProduct') {
+        Get-CimInstance -Namespace root/SecurityCenter2 -ClassName $class -ErrorAction SilentlyContinue |
+            Where-Object { $_.displayName -match 'McAfee' }
+    }
+}
+
 function Get-Snapshot {
     [pscustomobject]@{
         Products    = @(Get-McAfeeProduct)
@@ -176,14 +188,15 @@ function Get-Snapshot {
         Services    = @(Get-McAfeeService)
         Folders     = @($McAfeeFolders | Where-Object { $_ -notmatch '^\\' -and (Test-Path -LiteralPath $_) })
         Pending     = @(Get-PendingDeletePath)
+        Registered  = @(Get-McAfeeRegistration)
     }
 }
 
-function Test-ConsumerPresent {
+function Test-ToolNeeded {
+    # The McAfee tool takes 20+ minutes, so skip it when only drivers, folders or records are left
     param($Snapshot)
     [bool](@($Snapshot.Products | Where-Object { -not $_.Enterprise }).Count -or
-           @($Snapshot.Services | Where-Object { -not $_.PendingDelete }).Count -or
-           $Snapshot.Folders.Count)
+           @($Snapshot.Services | Where-Object { -not $_.PendingDelete -and $_.Name -notin $ConsumerDrivers }).Count)
 }
 
 # ============================== REMOVAL STEPS ==============================
@@ -314,12 +327,24 @@ function Invoke-Cleanup {
 }
 
 function Remove-McAfeeLeftover {
-    # Tidies up after MCPR. Drivers are deliberately left alone and reported instead,
-    # because force-deleting a network filter driver can take the machine offline.
+    # Tidies up after MCPR. Only the two known consumer drivers are removed. Any others are
+    # reported instead, because deleting a network driver can take the machine offline.
     foreach ($service in @(Get-McAfeeService | Where-Object { $_.InFolder -and -not $_.IsDriver -and -not $_.PendingDelete })) {
         Write-Log "Removing leftover service $($service.Name)"
         & sc.exe stop $service.Name 2>&1 | Out-Null
         & sc.exe delete $service.Name 2>&1 | Out-Null
+    }
+
+    foreach ($driver in @(Get-McAfeeService | Where-Object { $_.Name -in $ConsumerDrivers -and -not $_.PendingDelete })) {
+        Write-Log "Removing driver entry $($driver.Name)"
+        & sc.exe delete $driver.Name 2>&1 | Out-Null
+        if ($LASTEXITCODE -notin 0, 1072) { Add-Note "Driver $($driver.Name): delete returned $LASTEXITCODE" }
+    }
+
+    foreach ($entry in @(Get-McAfeeRegistration)) {
+        Write-Log "Removing Security Center record $($entry.displayName)"
+        try { $entry | Remove-CimInstance -ErrorAction Stop }
+        catch { Add-Note "Security Center record: $($_.Exception.Message)" }
     }
 
     Get-ScheduledTask -ErrorAction SilentlyContinue |
@@ -362,6 +387,7 @@ function Get-Result {
         $line = "${type}: $($s.Name) ($($s.State))"
         if ($s.PendingDelete) { $reboot += $line } else { $failed += $line }
     }
+    if (@($After.Registered).Count) { $failed += 'Security Center record: McAfee (other tools may still report it)' }
     foreach ($f in $After.Folders) {
         $isPending = @($After.Pending | Where-Object { $_ -eq $f -or $_.StartsWith("$f\", [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0
         if ($isPending) { $reboot += "Folder: $f" } else { $failed += "Folder: $f" }
@@ -402,10 +428,10 @@ function Invoke-Main {
              @($before.Appx | ForEach-Object { "$($_.Name) (Store app)" }) +
              @($before.Provisioned | ForEach-Object { "$($_.DisplayName) (provisioned app)" })
     $found = @($found | Select-Object -Unique)
-    $traces = $before.Services.Count + $before.Folders.Count
+    $traces = $before.Services.Count + $before.Folders.Count + $before.Registered.Count
 
     Write-Section 'FOUND' $found
-    if ($traces) { Write-Host "  Plus $($before.Services.Count) services/drivers and $($before.Folders.Count) folders" }
+    if ($traces) { Write-Host "  Plus $($before.Services.Count) services/drivers, $($before.Folders.Count) folders and $($before.Registered.Count) Security Center records" }
 
     if (-not $found.Count -and -not $traces) {
         Write-Host ''
@@ -432,20 +458,23 @@ function Invoke-Main {
     $now = Get-Snapshot
     if (@($now.Products | Where-Object { $_.Enterprise }).Count) {
         Add-Note 'A McAfee business product is still installed, so the consumer removal tool was not run.'
-    } elseif (Test-ConsumerPresent $now) {
-        # Locked-down working folder, so a standard user cannot swap files that run as System
-        $work = Join-Path "$env:windir\Temp" ('McAfeeRemoval_' + [guid]::NewGuid().ToString('N'))
-        New-Item -Path $work -ItemType Directory -Force -ErrorAction Stop | Out-Null
-        & icacls.exe $work /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' 2>&1 | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw 'Could not secure the working folder.' }
-        try {
-            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-            $toolRan = Invoke-Cleanup $work
-            # If the tool could not run, only tidy up when no product is still installed
-            if ($toolRan -or -not @((Get-Snapshot).Products).Count) { Remove-McAfeeLeftover }
-        } finally {
-            Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    } else {
+        $toolRan = $false
+        if (Test-ToolNeeded $now) {
+            # Locked-down working folder, so a standard user cannot swap files that run as System
+            $work = Join-Path "$env:windir\Temp" ('McAfeeRemoval_' + [guid]::NewGuid().ToString('N'))
+            New-Item -Path $work -ItemType Directory -Force -ErrorAction Stop | Out-Null
+            & icacls.exe $work /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' 2>&1 | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Could not secure the working folder.' }
+            try {
+                [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+                $toolRan = Invoke-Cleanup $work
+            } finally {
+                Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+            }
         }
+        # If the tool could not run, only tidy up when no product is still installed
+        if ($toolRan -or -not @((Get-Snapshot).Products).Count) { Remove-McAfeeLeftover }
     }
 
     # 4. Check what is actually left, rather than trusting exit codes
